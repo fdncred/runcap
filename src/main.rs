@@ -1,6 +1,9 @@
+use clap::Parser;
 use miette::IntoDiagnostic;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
-use std::io::Read;
+use std::io::{Read, Write, stdout};
+use tokio::fs::File;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 // Macro to handle errors by sending them via channel and returning early
@@ -22,6 +25,21 @@ const RED: &str = "\x1b[31m";
 const YELLOW: &str = "\x1b[33m";
 const RESET: &str = "\x1b[0m";
 
+/// Command-line arguments for runnu
+#[derive(Parser)]
+#[command(name = "runnu")]
+#[command(about = "Run a command in Nushell and capture ANSI escapes")]
+struct Args {
+    /// The command to execute in Nushell
+    #[arg(value_name = "COMMAND")]
+    command: String,
+    /// Optional log file to save all output including ANSI escapes
+    /// The log will contain the exact byte sequence with all ANSI escape codes
+    /// for later analysis or replay
+    #[arg(long)]
+    log_file: Option<String>,
+}
+
 /// Represents the different types of OSC progress events
 /// that Cargo can emit
 #[derive(Debug, Clone, PartialEq)]
@@ -41,8 +59,8 @@ enum OscEvent {
 const OSC_START: &str = "\x1b]9;4;";
 const OSC_END: &str = "\x1b\\";
 
-/// Buffer for accumulating and parsing OSC sequences from cargo output.
-/// OSC sequences are used by cargo to report build progress.
+/// Buffer for accumulating and parsing OSC sequences from output.
+/// OSC sequences are used by various programs to report progress.
 struct OscBuffer {
     data: String,
 }
@@ -116,44 +134,76 @@ impl OscBuffer {
 
 #[tokio::main]
 async fn main() -> miette::Result<()> {
-    // Clean previous build artifacts to ensure we see fresh progress output
-    println!("{}🧹 Running cargo clean...{}", YELLOW, RESET);
-    std::process::Command::new("cargo")
-        .arg("clean")
-        .arg("-q")
-        .status()
-        .into_diagnostic()?;
+    // Parse command-line arguments
+    let args = Args::parse();
+
+    // Open log file if specified
+    let mut log_file = if let Some(path) = &args.log_file {
+        Some(File::create(path).await.into_diagnostic()?)
+    } else {
+        None
+    };
 
     println!(
-        "\n{}Starting Cargo build with OSC capture...{}",
-        YELLOW, RESET
+        "{}Starting Nushell to execute: {}{}",
+        YELLOW, args.command, RESET
     );
+    if let Some(path) = &args.log_file {
+        println!(
+            "{}Logging all output (including ANSI escapes) to: {}{}",
+            YELLOW, path, RESET
+        );
+    }
     println!(
         "{}========================================{}\n",
         YELLOW, RESET
     );
 
-    // Set up communication channels for OSC events and build results
+    // Set up communication channels for output, events, and result
+    let (output_sender, mut output_receiver) = unbounded_channel::<Vec<u8>>();
     let (event_sender, mut event_receiver) = unbounded_channel::<OscEvent>();
     let (result_sender, mut result_receiver) =
         unbounded_channel::<miette::Result<portable_pty::ExitStatus>>();
 
-    // Spawn the cargo build process in a PTY to capture OSC sequences
-    let _build_task = tokio::spawn(spawn_cargo_with_osc_capture(event_sender, result_sender));
+    // Spawn the nushell process in a PTY to capture all output
+    let _nu_task = tokio::spawn(spawn_nu_with_capture(
+        args.command,
+        output_sender,
+        event_sender,
+        result_sender,
+    ));
 
-    // Main event loop: process OSC events until build completes
+    // Main event loop: process output and events until command completes
     loop {
         tokio::select! {
-            // Build has finished
+            // Command has finished
             Some(result) = result_receiver.recv() => {
                 let exit_status = result?;
                 println!(
-                    "\n{}✅ Build completed with status: {:?}{}",
+                    "\n{}✅ Command completed with status: {:?}{}",
                     GREEN, exit_status, RESET
                 );
                 break;
             }
-            // Handle incoming OSC progress events
+            // Handle incoming output (raw bytes with ANSI escapes)
+            Some(output) = output_receiver.recv() => {
+                // CAPTURE ALL ANSI ESCAPES: Write the complete raw output to stdout
+                // This preserves every ANSI escape sequence exactly as emitted by the command
+                // Including: \x1b[... (CSI sequences), \x1b] (OSC), \x1bP (DCS), etc.
+                // To process individual ANSI escapes, you could use a parser here
+                let mut stdout = stdout();
+                stdout.write_all(&output).into_diagnostic()?;
+                stdout.flush().into_diagnostic()?;
+
+                // If logging is enabled, write the same raw bytes to the log file
+                // This captures EVERY ANSI escape sequence emitted during the session
+                // The log file will contain the exact byte sequence for later analysis
+                if let Some(ref mut file) = log_file {
+                    file.write_all(&output).await.into_diagnostic()?;
+                    file.flush().await.into_diagnostic()?;
+                }
+            }
+            // Handle parsed OSC events (for demonstration)
             Some(event) = event_receiver.recv() => {
                 handle_osc_event(event);
             }
@@ -163,41 +213,25 @@ async fn main() -> miette::Result<()> {
     Ok(())
 }
 
-/// Handles an OSC event by printing appropriate status messages.
-fn handle_osc_event(event: OscEvent) {
-    match event {
-        OscEvent::ProgressUpdate(percentage) => {
-            println!("{}📊 cargo build progress: {}%{}", GREEN, percentage, RESET);
-        }
-        OscEvent::ProgressCleared => {
-            println!("{}✓ Progress tracking cleared{}", GREEN, RESET);
-        }
-        OscEvent::BuildError => {
-            println!("{}❌ Build error occurred{}", RED, RESET);
-        }
-        OscEvent::IndeterminateProgress => {
-            println!("{}⏳ Build in progress (indeterminate){}", GREEN, RESET);
-        }
-    }
-}
-
-/// Spawns a cargo build process in a pseudo-terminal and captures OSC sequences.
-/// Sends OSC events via `event_sender` and the final exit status via `result_sender`.
-async fn spawn_cargo_with_osc_capture(
+/// Spawns a nushell process in a pseudo-terminal and captures all output.
+/// Sends output bytes via `output_sender`, OSC events via `event_sender`, and the final exit status via `result_sender`.
+async fn spawn_nu_with_capture(
+    command: String,
+    output_sender: UnboundedSender<Vec<u8>>,
     event_sender: UnboundedSender<OscEvent>,
     result_sender: UnboundedSender<miette::Result<portable_pty::ExitStatus>>,
 ) -> miette::Result<()> {
     // Run the PTY setup and command execution in a separate task
     tokio::task::spawn(async move {
         let pty_pair = try_send!(result_sender, setup_pty());
-        let command = try_send!(result_sender, setup_command());
+        let command = try_send!(result_sender, setup_command(command));
         let child = try_send!(result_sender, spawn_child(&pty_pair, command));
         let reader = try_send!(result_sender, clone_reader(&pty_pair));
 
-        // Start background task to read output and parse OSC sequences
-        spawn_output_reader(reader, event_sender);
+        // Start background task to read output, parse OSC, and send both raw bytes and events
+        spawn_output_reader(reader, output_sender, event_sender);
 
-        // Wait for the build to complete
+        // Wait for the command to complete
         let exit_status = try_send!(result_sender, wait_for_child(child));
         let _ = result_sender.send(Ok(exit_status));
     })
@@ -220,15 +254,33 @@ fn setup_pty() -> miette::Result<portable_pty::PtyPair> {
         .map_err(|e| miette::miette!("Failed to open PTY: {}", e))
 }
 
-/// Sets up the cargo build command with appropriate environment.
-fn setup_command() -> miette::Result<CommandBuilder> {
-    let mut cmd = CommandBuilder::new("cargo");
-    cmd.arg("build");
-    // Set TERM_PROGRAM to enable OSC sequences in WezTerm-compatible terminals
-    cmd.env("TERM_PROGRAM", "WezTerm");
+/// Sets up the nushell command with the specified command to execute.
+fn setup_command(command: String) -> miette::Result<CommandBuilder> {
+    let mut cmd = CommandBuilder::new("nu");
+    cmd.arg("-c");
+    cmd.arg(command);
     // Ensure the command runs in the current working directory
     cmd.cwd(std::env::current_dir().into_diagnostic()?);
     Ok(cmd)
+}
+
+/// Handles an OSC event by printing appropriate status messages.
+/// This demonstrates how OSC events can be processed separately from raw output.
+fn handle_osc_event(event: OscEvent) {
+    match event {
+        OscEvent::ProgressUpdate(percentage) => {
+            println!("{}📊 Progress update: {}%{}", GREEN, percentage, RESET);
+        }
+        OscEvent::ProgressCleared => {
+            println!("{}✓ Progress cleared{}", GREEN, RESET);
+        }
+        OscEvent::BuildError => {
+            println!("{}❌ Build error detected{}", RED, RESET);
+        }
+        OscEvent::IndeterminateProgress => {
+            println!("{}⏳ Indeterminate progress{}", GREEN, RESET);
+        }
+    }
 }
 
 /// Spawns the child process in the PTY slave.
@@ -250,8 +302,18 @@ fn clone_reader(pty_pair: &portable_pty::PtyPair) -> miette::Result<Box<dyn Read
         .map_err(|e| miette::miette!("Failed to clone PTY reader: {}", e))
 }
 
-/// Spawns a background task to read from the PTY and parse OSC sequences.
-fn spawn_output_reader(mut reader: Box<dyn Read + Send>, event_sender: UnboundedSender<OscEvent>) {
+/// Spawns a background task to read from the PTY, parse OSC sequences, and send both raw output and events.
+///
+/// THIS IS WHERE ALL ANSI ESCAPES ARE CAPTURED:
+/// - The raw bytes read from the PTY include ALL ANSI escape sequences emitted by the command
+/// - ANSI escapes include: cursor movement (\x1b[...), colors (\x1b[...m), OSC sequences (\x1b]9;4;...), etc.
+/// - To capture every ANSI escape, we send the complete raw buffer without filtering
+/// - For more advanced processing, you could parse all ANSI sequences here using a library like `ansi-parser`
+fn spawn_output_reader(
+    mut reader: Box<dyn Read + Send>,
+    output_sender: UnboundedSender<Vec<u8>>,
+    event_sender: UnboundedSender<OscEvent>,
+) {
     tokio::task::spawn_blocking(move || {
         let mut buffer = [0u8; 4096];
         let mut osc_buffer = OscBuffer::new();
@@ -260,7 +322,13 @@ fn spawn_output_reader(mut reader: Box<dyn Read + Send>, event_sender: Unbounded
             match reader.read(&mut buffer) {
                 Ok(0) => break, // EOF reached
                 Ok(n) => {
-                    // Parse OSC sequences and send events
+                    // CAPTURE ALL ANSI ESCAPES: Send the complete raw bytes as received
+                    // This includes every ANSI escape sequence: colors, cursor movements, OSC, etc.
+                    // No filtering or processing - everything passes through exactly as emitted
+                    let _ = output_sender.send(buffer[..n].to_vec());
+
+                    // Additionally parse OSC sequences (a subset of ANSI escapes) for demonstration
+                    // This shows how you could filter specific ANSI escape types
                     for event in osc_buffer.append_and_extract(&buffer, n) {
                         let _ = event_sender.send(event);
                     }
