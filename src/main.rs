@@ -128,7 +128,7 @@ async fn main() -> Result<()> {
     let cursor_query = "\x1b[6n";
 
     // Clone writer for use inside the blocking reader thread
-    let writer_clone = writer.clone();
+    // let writer_clone = writer.clone();
     // Clone child for checking exit in reader thread
     let child_clone = child_arc.clone();
 
@@ -171,13 +171,13 @@ async fn main() -> Result<()> {
             let mut handled = 0;
             while let Some(qpos) = detect_buf[handled..].find(cursor_query) {
                 let pos = handled + qpos;
-                {
-                    // Immediately reply with a plausible cursor position
-                    // \x1b[1;1R = row 1, column 1 (top-left after clear)
-                    let mut w = writer_clone.lock().unwrap();
-                    let _ = w.write_all(b"\x1b[1;1R");
-                    let _ = w.flush();
-                }
+                //{
+                    // Skip responding to cursor position queries to avoid triggering redraws
+                    // eprintln!("Skipping response to cursor position query");
+                    // let mut w = writer_clone.lock().unwrap();
+                    // let _ = w.write_all(b"\x1b[1;1R");
+                    // let _ = w.flush();
+                //}
                 handled = pos + cursor_query.len();
             }
             // Remove handled portion to avoid re-processing
@@ -203,14 +203,15 @@ async fn main() -> Result<()> {
 
     // Give Reedline time to print welcome message and draw first prompt
     println!("Initializing reedline demo...");
-    sleep(Duration::from_millis(1500)).await;
+    sleep(Duration::from_millis(100)).await;
 
     // Pre-emptively send a cursor response in case Reedline asks early
-    {
-        let mut w = writer.lock().unwrap();
-        let _ = w.write_all(b"\x1b[1;1R");
-        let _ = w.flush();
-    }
+    // {
+    //       eprintln!("Skipping response to cursor position query");
+    //     let mut w = writer.lock().unwrap();
+    //     let _ = w.write_all(b"\x1b[1;1R");
+    //     let _ = w.flush();
+    // }
 
     // Maximum time to wait for each prompt detection
     let timeout_dur = Duration::from_secs(15);
