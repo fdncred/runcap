@@ -24,10 +24,10 @@ use tokio::task;
 use tokio::time::error::Elapsed;
 use tokio::time::{sleep, timeout}; // explicit import for timeout error type
 
-// Command-line arguments: --cmd1 "ls" --cmd2 "pwd"
+// Example: cargo run -- --cmd1 "ls" --cmd2 "pwd" --bin /Users/fdncred/src/reedline/target/debug/examples/semantic_prompt_interactive
 #[derive(StructOpt, Debug)]
 #[structopt(
-    name = "reedline-runner",
+    name = "reedline-runcap",
     about = "Run commands in Reedline semantic prompt demo via PTY"
 )]
 struct Opt {
@@ -46,16 +46,27 @@ struct Opt {
     /// PTY height (rows) – default 24
     #[structopt(long = "height", default_value = "24")]
     height: u16,
+
+    /// Path to the binary to run (must be absolute and exist)
+    #[structopt(long = "bin")]
+    bin: String,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Parse --cmd1 and --cmd2 from command line
+    // Parse command line arguments
     let opt = Opt::from_args();
 
-    // Path to the Reedline example binary we built
-    let reedline_bin =
-        "/Users/fdncred/src/reedline/target/debug/examples/semantic_prompt_interactive";
+    // Validate the binary path
+    let path = Path::new(&opt.bin);
+    if !path.is_absolute() {
+        bail!("Binary path must be absolute");
+    }
+    if !path.exists() {
+        bail!("Binary does not exist: {}", opt.bin);
+    }
+
+    let reedline_bin = &opt.bin;
 
     // Create the PTY system (platform-specific pseudo-terminal factory)
     let pty_system = native_pty_system();
