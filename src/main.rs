@@ -89,7 +89,10 @@ async fn main() -> Result<()> {
     cmd.cwd(env::current_dir()?); // run in current working directory
 
     // Spawn the Reedline process attached to the slave side of the PTY
-    let mut child = slave.spawn_command(cmd)?;
+    let child = slave.spawn_command(cmd)?;
+
+    // Wrap child in Arc<Mutex<>> so reader thread can check if it exited
+    let child_arc = Arc::new(Mutex::new(child));
 
     // Clone a reader handle for the master PTY (we read output here)
     let mut reader = controller.try_clone_reader()?;
@@ -126,6 +129,8 @@ async fn main() -> Result<()> {
 
     // Clone writer for use inside the blocking reader thread
     let writer_clone = writer.clone();
+    // Clone child for checking exit in reader thread
+    let child_clone = child_arc.clone();
 
     // Spawn a blocking task to continuously read PTY output
     let reader_handle = task::spawn_blocking(move || {
@@ -152,6 +157,14 @@ async fn main() -> Result<()> {
             // Convert chunk to string for pattern matching
             let chunk = String::from_utf8_lossy(&buffer[0..n]).to_string();
             detect_buf.push_str(&chunk);
+
+            // Check if child has exited
+            {
+                let mut c = child_clone.lock().unwrap();
+                if c.try_wait()?.is_some() {
+                    break; // child exited, stop reading
+                }
+            }
 
             // Look for cursor position queries (\x1b[6n)
             // Reedline uses these to know where the cursor is
@@ -258,7 +271,10 @@ async fn main() -> Result<()> {
 
     // Wait for the child process to actually exit
     println!("→ Waiting for process to exit...");
-    let status_handle = task::spawn_blocking(move || child.wait());
+    let status_handle = task::spawn_blocking(move || {
+        let mut c = child_arc.lock().unwrap();
+        c.wait()
+    });
     let status = status_handle.await??;
     println!("→ Exited with status: {:?}", status);
 
