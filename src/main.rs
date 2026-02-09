@@ -1,349 +1,232 @@
-use clap::Parser;
-use miette::IntoDiagnostic;
+use std::env;
+use std::fs::OpenOptions;
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
-use std::io::{Read, Write, stdout};
-use tokio::fs::File;
-use tokio::io::AsyncWriteExt;
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tempfile::NamedTempFile;
+use tokio::sync::mpsc::unbounded_channel;
+use tokio::task;
+use tokio::time::{sleep, timeout};
 
-// Macro to handle errors by sending them via channel and returning early
-macro_rules! try_send {
-    ($sender:expr, $expr:expr) => {
-        match $expr {
-            Ok(val) => val,
-            Err(e) => {
-                let _ = $sender.send(Err(e));
-                return;
+fn strip_basic_ansi(input: &[u8]) -> String {
+    let mut result = Vec::new();
+    let mut bytes = input.iter().peekable();
+    while let Some(&&b) = bytes.peek() {
+        if b == 0x1b {
+            bytes.next();
+            if let Some(&&next) = bytes.peek() {
+                if next == b'[' {
+                    bytes.next();
+                    while let Some(&&inner) = bytes.peek() {
+                        bytes.next();
+                        if inner.is_ascii_alphabetic() || inner == b'm' {
+                            break;
+                        }
+                    }
+                } else {
+                    result.push(b);
+                    result.push(next);
+                    bytes.next();
+                }
+            } else {
+                result.push(b);
             }
-        }
-    };
-}
-
-// ANSI color codes for better output
-const GREEN: &str = "\x1b[32m";
-const RED: &str = "\x1b[31m";
-const YELLOW: &str = "\x1b[33m";
-const RESET: &str = "\x1b[0m";
-
-/// Command-line arguments for runnu
-#[derive(Parser)]
-#[command(name = "runnu")]
-#[command(about = "Run a command in Nushell and capture ANSI escapes")]
-struct Args {
-    /// The command to execute in Nushell
-    #[arg(value_name = "COMMAND")]
-    command: String,
-    /// Optional log file to save all output including ANSI escapes
-    /// The log will contain the exact byte sequence with all ANSI escape codes
-    /// for later analysis or replay
-    #[arg(long)]
-    log_file: Option<String>,
-}
-
-/// Represents the different types of OSC progress events
-/// that Cargo can emit
-#[derive(Debug, Clone, PartialEq)]
-enum OscEvent {
-    /// Set specific progress value 0-100% (OSC state 1)
-    ProgressUpdate(u8),
-    /// Clear/remove progress indicator (OSC state 0)
-    ProgressCleared,
-    /// Build error occurred (OSC state 2)
-    BuildError,
-    /// Indeterminate progress - build is running but no
-    /// specific progress (OSC state 3)
-    IndeterminateProgress,
-}
-
-/// OSC 9;4 sequence constants
-const OSC_START: &str = "\x1b]9;4;";
-const OSC_END: &str = "\x1b\\";
-
-/// Buffer for accumulating and parsing OSC sequences from output.
-/// OSC sequences are used by various programs to report progress.
-struct OscBuffer {
-    data: String,
-}
-
-impl OscBuffer {
-    /// Creates a new empty OSC buffer.
-    fn new() -> Self {
-        Self {
-            data: String::new(),
+        } else {
+            result.push(b);
+            bytes.next();
         }
     }
-
-    /// Appends new bytes to the buffer and extracts any complete OSC sequences.
-    /// Returns a vector of parsed OSC events.
-    fn append_and_extract(&mut self, buffer: &[u8], n: usize) -> Vec<OscEvent> {
-        // Convert bytes to string and append to accumulated data
-        let text = String::from_utf8_lossy(&buffer[..n]);
-        self.data.push_str(&text);
-
-        let mut events = Vec::new();
-
-        // Find and process all complete OSC sequences
-        while let Some(event) = self.extract_next_sequence() {
-            events.push(event);
-        }
-
-        events
-    }
-
-    /// Extracts the next complete OSC sequence from the buffer, if available.
-    fn extract_next_sequence(&mut self) -> Option<OscEvent> {
-        // Find start of OSC sequence
-        let start_idx = self.data.find(OSC_START)?;
-        let after_start_idx = start_idx + OSC_START.len();
-
-        // Find end of sequence
-        let end_idx = self.data[after_start_idx..].find(OSC_END)?;
-        let params_end_idx = after_start_idx + end_idx;
-        let sequence_end_idx = params_end_idx + OSC_END.len();
-
-        // Extract and parse parameters
-        let params = &self.data[after_start_idx..params_end_idx];
-        let event = self.parse_osc_params(params);
-
-        // Remove processed portion from buffer
-        self.data.drain(0..sequence_end_idx);
-
-        event
-    }
-
-    /// Parses OSC parameters string into an OscEvent.
-    /// Expected format: "state;progress" where state is 0-3 and progress is a float.
-    fn parse_osc_params(&self, params: &str) -> Option<OscEvent> {
-        let parts: Vec<&str> = params.split(';').collect();
-        if parts.len() != 2 {
-            return None;
-        }
-
-        let state = parts[0].parse::<u8>().ok()?;
-        let progress = parts[1].parse::<f64>().ok()?;
-
-        match state {
-            0 => Some(OscEvent::ProgressCleared),
-            1 => Some(OscEvent::ProgressUpdate(progress as u8)),
-            2 => Some(OscEvent::BuildError),
-            3 => Some(OscEvent::IndeterminateProgress),
-            _ => None,
-        }
-    }
+    String::from_utf8_lossy(&result).into_owned()
 }
 
 #[tokio::main]
-async fn main() -> miette::Result<()> {
-    // Parse command-line arguments
-    let args = Args::parse();
-
-    // Open log file if specified
-    let mut log_file = if let Some(path) = &args.log_file {
-        Some(File::create(path).await.into_diagnostic()?)
-    } else {
-        None
-    };
-
-    println!(
-        "{}Starting Nushell to execute: {}{}",
-        YELLOW, args.command, RESET
-    );
-    if let Some(path) = &args.log_file {
-        println!(
-            "{}Logging all output (including ANSI escapes) to: {}{}",
-            YELLOW, path, RESET
-        );
+async fn main() -> Result<()> {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        eprintln!("Usage: {} \"your nu command here\"", args[0]);
+        std::process::exit(1);
     }
-    println!(
-        "{}========================================{}\n",
-        YELLOW, RESET
-    );
+    let nu_command = &args[1];
 
-    // Set up communication channels for output, events, and result
-    let (output_sender, mut output_receiver) = unbounded_channel::<Vec<u8>>();
-    let (event_sender, mut event_receiver) = unbounded_channel::<OscEvent>();
-    let (result_sender, mut result_receiver) =
-        unbounded_channel::<miette::Result<portable_pty::ExitStatus>>();
+    // Create temporary env config file to force unique prompt indicator
+    let mut temp_env_file = NamedTempFile::new().context("create temp env file")?;
+    temp_env_file.write_all(b"$env.PROMPT_INDICATOR = \"UNIQUE_PROMPT> \"\n")?;
+    let temp_env_path = temp_env_file.path().to_owned();
 
-    // Spawn the nushell process in a PTY to capture all output
-    let _nu_task = tokio::spawn(spawn_nu_with_capture(
-        args.command,
-        output_sender,
-        event_sender,
-        result_sender,
-    ));
-
-    // Main event loop: process output and events until command completes
-    loop {
-        tokio::select! {
-            // Command has finished
-            Some(result) = result_receiver.recv() => {
-                let exit_status = result?;
-                println!(
-                    "\n{}✅ Command completed with status: {:?}{}",
-                    GREEN, exit_status, RESET
-                );
-                break;
-            }
-            // Handle incoming output (raw bytes with ANSI escapes)
-            Some(output) = output_receiver.recv() => {
-                // CAPTURE ALL ANSI ESCAPES: Write the complete raw output to stdout
-                // This preserves every ANSI escape sequence exactly as emitted by the command
-                // Including: \x1b[... (CSI sequences), \x1b] (OSC), \x1bP (DCS), etc.
-                // To process individual ANSI escapes, you could use a parser here
-                let mut stdout = stdout();
-                stdout.write_all(&output).into_diagnostic()?;
-                stdout.flush().into_diagnostic()?;
-
-                // If logging is enabled, write the same raw bytes to the log file
-                // This captures EVERY ANSI escape sequence emitted during the session
-                // The log file will contain the exact byte sequence for later analysis
-                if let Some(ref mut file) = log_file {
-                    file.write_all(&output).await.into_diagnostic()?;
-                    file.flush().await.into_diagnostic()?;
-                }
-            }
-            // Handle parsed OSC events (for demonstration)
-            Some(event) = event_receiver.recv() => {
-                handle_osc_event(event);
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Spawns a nushell process in a pseudo-terminal and captures all output.
-/// Sends output bytes via `output_sender`, OSC events via `event_sender`, and the final exit status via `result_sender`.
-async fn spawn_nu_with_capture(
-    command: String,
-    output_sender: UnboundedSender<Vec<u8>>,
-    event_sender: UnboundedSender<OscEvent>,
-    result_sender: UnboundedSender<miette::Result<portable_pty::ExitStatus>>,
-) -> miette::Result<()> {
-    // Run the PTY setup and command execution in a separate task
-    tokio::task::spawn(async move {
-        let pty_pair = try_send!(result_sender, setup_pty());
-        let command = try_send!(result_sender, setup_command(command));
-        let child = try_send!(result_sender, spawn_child(&pty_pair, command));
-        let reader = try_send!(result_sender, clone_reader(&pty_pair));
-
-        // Start background task to read output, parse OSC, and send both raw bytes and events
-        spawn_output_reader(reader, output_sender, event_sender);
-
-        // Wait for the command to complete
-        let exit_status = try_send!(result_sender, wait_for_child(child));
-        let _ = result_sender.send(Ok(exit_status));
-    })
-    .await
-    .into_diagnostic()?;
-
-    Ok(())
-}
-
-/// Sets up a new pseudo-terminal pair for running the command.
-fn setup_pty() -> miette::Result<portable_pty::PtyPair> {
     let pty_system = native_pty_system();
-    pty_system
+    let pair = pty_system
         .openpty(PtySize {
-            rows: 24,
-            cols: 80,
+            rows: 30,
+            cols: 140,
             pixel_width: 0,
             pixel_height: 0,
         })
-        .map_err(|e| miette::miette!("Failed to open PTY: {}", e))
-}
+        .context("openpty failed")?;
 
-/// Sets up the nushell command with the specified command to execute.
-fn setup_command(command: String) -> miette::Result<CommandBuilder> {
+    let controller = pair.master;
+    let slave = pair.slave;
+
     let mut cmd = CommandBuilder::new("nu");
-    cmd.arg("-c");
-    cmd.arg(command);
-    // Ensure the command runs in the current working directory
-    cmd.cwd(std::env::current_dir().into_diagnostic()?);
-    Ok(cmd)
-}
+    cmd.arg("--interactive");
+    cmd.arg("--env-config");
+    cmd.arg(&temp_env_path);
+    cmd.arg("--no-config-file");
+    cmd.cwd(env::current_dir()?);
 
-/// Handles an OSC event by printing appropriate status messages.
-/// This demonstrates how OSC events can be processed separately from raw output.
-fn handle_osc_event(event: OscEvent) {
-    match event {
-        OscEvent::ProgressUpdate(percentage) => {
-            println!("{}📊 Progress update: {}%{}", GREEN, percentage, RESET);
-        }
-        OscEvent::ProgressCleared => {
-            println!("{}✓ Progress cleared{}", GREEN, RESET);
-        }
-        OscEvent::BuildError => {
-            println!("{}❌ Build error detected{}", RED, RESET);
-        }
-        OscEvent::IndeterminateProgress => {
-            println!("{}⏳ Indeterminate progress{}", GREEN, RESET);
-        }
-    }
-}
+    let mut child = slave.spawn_command(cmd).context("spawn nu failed")?;
 
-/// Spawns the child process in the PTY slave.
-fn spawn_child(
-    pty_pair: &portable_pty::PtyPair,
-    cmd: CommandBuilder,
-) -> miette::Result<Box<dyn portable_pty::Child + Send + Sync>> {
-    pty_pair
-        .slave
-        .spawn_command(cmd)
-        .map_err(|e| miette::miette!("Failed to spawn cargo: {}", e))
-}
-
-/// Clones the PTY reader for output processing.
-fn clone_reader(pty_pair: &portable_pty::PtyPair) -> miette::Result<Box<dyn Read + Send>> {
-    pty_pair
-        .master
+    let mut reader = controller
         .try_clone_reader()
-        .map_err(|e| miette::miette!("Failed to clone PTY reader: {}", e))
-}
+        .context("clone reader failed")?;
 
-/// Spawns a background task to read from the PTY, parse OSC sequences, and send both raw output and events.
-///
-/// THIS IS WHERE ALL ANSI ESCAPES ARE CAPTURED:
-/// - The raw bytes read from the PTY include ALL ANSI escape sequences emitted by the command
-/// - ANSI escapes include: cursor movement (\x1b[...), colors (\x1b[...m), OSC sequences (\x1b]9;4;...), etc.
-/// - To capture every ANSI escape, we send the complete raw buffer without filtering
-/// - For more advanced processing, you could parse all ANSI sequences here using a library like `ansi-parser`
-fn spawn_output_reader(
-    mut reader: Box<dyn Read + Send>,
-    output_sender: UnboundedSender<Vec<u8>>,
-    event_sender: UnboundedSender<OscEvent>,
-) {
-    tokio::task::spawn_blocking(move || {
-        let mut buffer = [0u8; 4096];
-        let mut osc_buffer = OscBuffer::new();
+    let writer_inner = controller.take_writer().context("take writer failed")?;
+    let writer = Arc::new(Mutex::new(writer_inner));
+
+    controller
+        .resize(PtySize {
+            rows: 30,
+            cols: 140,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .context("resize pty")?;
+
+    let log_path = Path::new("nu_log.txt");
+    let mut log_file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(log_path)
+        .context("open log file failed")?;
+
+    let (prompt_sender, mut prompt_receiver) = unbounded_channel::<()>();
+
+    let unique_indicator = "UNIQUE_PROMPT> ";
+
+    let writer_clone = writer.clone();
+    let reader_handle = task::spawn_blocking(move || {
+        let mut buffer = vec![0u8; 16384];
+        let mut accum = Vec::with_capacity(65536);
+        let mut detect_buffer = String::new();
+        let cursor_query = "\x1b[6n";
 
         loop {
-            match reader.read(&mut buffer) {
-                Ok(0) => break, // EOF reached
-                Ok(n) => {
-                    // CAPTURE ALL ANSI ESCAPES: Send the complete raw bytes as received
-                    // This includes every ANSI escape sequence: colors, cursor movements, OSC, etc.
-                    // No filtering or processing - everything passes through exactly as emitted
-                    let _ = output_sender.send(buffer[..n].to_vec());
-
-                    // Additionally parse OSC sequences (a subset of ANSI escapes) for demonstration
-                    // This shows how you could filter specific ANSI escape types
-                    for event in osc_buffer.append_and_extract(&buffer, n) {
-                        let _ = event_sender.send(event);
-                    }
+            let n = match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    eprintln!("PTY read error: {}", e);
+                    break;
                 }
-                Err(_) => break, // Read error, exit gracefully
+            };
+
+            if let Err(e) = log_file.write_all(&buffer[0..n]) {
+                eprintln!("Log write error: {}", e);
+            }
+
+            let text = String::from_utf8_lossy(&buffer[0..n]).to_string();
+            detect_buffer.push_str(&text);
+
+            // Detect cursor position query and respond
+            if detect_buffer.contains(cursor_query) {
+                let mut w = writer_clone.lock().unwrap();
+                if let Err(e) = w.write_all(b"\x1b[1;1R") {
+                    eprintln!("Failed to respond to cursor query: {}", e);
+                }
+                if let Err(e) = w.flush() {
+                    eprintln!("Flush error: {}", e);
+                }
+                // Clear detect_buffer to avoid repeated responses
+                detect_buffer.clear();
+            }
+
+            accum.extend_from_slice(&buffer[0..n]);
+
+            let tail_start = accum.len().saturating_sub(8192);
+            let tail = &accum[tail_start..];
+
+            let cleaned = strip_basic_ansi(tail);
+            if cleaned.contains(unique_indicator) {
+                let _ = prompt_sender.send(());
+                accum.clear();
             }
         }
-    });
-}
 
-/// Waits for the child process to complete and returns its exit status.
-fn wait_for_child(
-    mut child: Box<dyn portable_pty::Child + Send + Sync>,
-) -> miette::Result<portable_pty::ExitStatus> {
-    child
-        .wait()
-        .map_err(|e| miette::miette!("Child process wait failed: {:?}", e))
+        Ok::<(), io::Error>(())
+    });
+
+    println!("Waiting for Nushell to start with forced unique prompt...");
+    sleep(Duration::from_millis(800)).await;
+
+    println!(
+        "→ Waiting for initial prompt (looking for '{}')",
+        unique_indicator.trim()
+    );
+    let recv_timeout = Duration::from_secs(5);
+    if timeout(recv_timeout, prompt_receiver.recv())
+        .await
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        anyhow::bail!(
+            "Timeout ({:?}) waiting for initial prompt. Check nu_log.txt — is there any output? \
+             Does it contain '{}' (possibly with colors)? \
+             Ensure 'nu' is in PATH and runs interactively. If log shows \x1b[6n but no prompt, the cursor response may need adjustment.",
+            recv_timeout,
+            unique_indicator.trim()
+        );
+    }
+    println!("→ Initial prompt detected!");
+
+    sleep(Duration::from_millis(200)).await;
+
+    println!("→ Sending command: {}", nu_command);
+    let mut w = writer.lock().unwrap();
+    w.write_all(format!("{}\r\n", nu_command).as_bytes())
+        .context("write command failed")?;
+    w.flush().context("flush command")?;
+
+    println!("→ Waiting for prompt after command...");
+    if timeout(recv_timeout, prompt_receiver.recv())
+        .await
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        anyhow::bail!(
+            "Timeout ({:?}) waiting for prompt after command. Check nu_log.txt for errors/output.",
+            recv_timeout
+        );
+    }
+    println!("→ Prompt after command detected!");
+
+    sleep(Duration::from_millis(300)).await;
+
+    println!("→ Sending exit");
+    w.write_all(b"exit\r\n").context("write exit")?;
+    w.flush().context("flush exit")?;
+
+    let status_handle = task::spawn_blocking(move || child.wait());
+    let status = status_handle.await??;
+    println!("→ Nushell exited with: {:?}", status);
+
+    drop(slave);
+
+    sleep(Duration::from_millis(500)).await;
+
+    let _ = reader_handle.await?;
+
+    // Clean up temp file
+    drop(temp_env_file);
+
+    println!("→ Done. Raw ANSI session (with colors + escapes) saved to nu_log.txt");
+    println!("   View with: cat nu_log.txt | less -R");
+
+    Ok(())
 }
