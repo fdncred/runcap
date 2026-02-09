@@ -1,3 +1,4 @@
+// Standard library imports for file I/O, paths, synchronization, etc.
 use std::env;
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
@@ -5,25 +6,55 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+// anyhow for clean error handling with context and bail!
+use anyhow::{Result, bail};
+
+// portable-pty: our PTY (pseudo-terminal) library that lets us emulate a terminal
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+
+// structopt: parses command-line arguments (--cmd1, --cmd2)
+use structopt::StructOpt;
+
+// tokio channels for communicating between reader thread and main async task
 use tokio::sync::mpsc::unbounded_channel;
+
+// tokio task spawning (for blocking reader loop)
 use tokio::task;
-use tokio::time::{sleep, timeout};
+
+// tokio timing utilities for sleeps and timeouts
+use tokio::time::error::Elapsed;
+use tokio::time::{sleep, timeout}; // explicit import for timeout error type
+
+// Command-line arguments: --cmd1 "ls" --cmd2 "pwd"
+#[derive(StructOpt, Debug)]
+#[structopt(
+    name = "reedline-runner",
+    about = "Runs commands in the Reedline semantic_prompt_interactive example via PTY"
+)]
+struct Opt {
+    /// First command to send to the REPL (optional)
+    #[structopt(long = "cmd1")]
+    cmd1: Option<String>,
+
+    /// Second command to send to the REPL (optional)
+    #[structopt(long = "cmd2")]
+    cmd2: Option<String>,
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
-        eprintln!("Usage: {} \"command to run in reedline demo\"", args[0]);
-        std::process::exit(1);
-    }
-    let command = &args[1];
+    // Parse --cmd1 and --cmd2 from command line
+    let opt = Opt::from_args();
 
+    // Path to the Reedline example binary we built
     let reedline_bin =
         "/Users/fdncred/src/reedline/target/debug/examples/semantic_prompt_interactive";
 
+    // Create the PTY system (platform-specific pseudo-terminal factory)
     let pty_system = native_pty_system();
+
+    // Open a new PTY pair with reasonable size (30 rows × 140 cols)
+    // This gives us master (our side) and slave (child's side)
     let pair = pty_system.openpty(PtySize {
         rows: 30,
         cols: 140,
@@ -31,18 +62,27 @@ async fn main() -> Result<()> {
         pixel_height: 0,
     })?;
 
+    // master = what we read from / write to
     let controller = pair.master;
+    // slave = what the child process sees as its stdin/stdout/stderr
     let slave = pair.slave;
 
+    // Prepare command: run the Reedline demo binary
     let mut cmd = CommandBuilder::new(reedline_bin);
-    cmd.cwd(env::current_dir()?);
+    cmd.cwd(env::current_dir()?); // run in current working directory
 
+    // Spawn the Reedline process attached to the slave side of the PTY
     let mut child = slave.spawn_command(cmd)?;
 
+    // Clone a reader handle for the master PTY (we read output here)
     let mut reader = controller.try_clone_reader()?;
+
+    // Take ownership of the writer side (we write input here)
     let writer_inner = controller.take_writer()?;
+    // Wrap writer in Arc<Mutex<>> so reader thread can also write responses
     let writer = Arc::new(Mutex::new(writer_inner));
 
+    // Optional: resize PTY to ensure Reedline knows the window size
     controller.resize(PtySize {
         rows: 30,
         cols: 140,
@@ -50,6 +90,7 @@ async fn main() -> Result<()> {
         pixel_height: 0,
     })?;
 
+    // Open log file where we save all raw PTY output (including ANSI escapes)
     let log_path = Path::new("reedline_log.txt");
     let mut log_file = OpenOptions::new()
         .write(true)
@@ -57,19 +98,29 @@ async fn main() -> Result<()> {
         .truncate(true)
         .open(log_path)?;
 
+    // Channel to notify main task when a prompt is detected
     let (prompt_sender, mut prompt_receiver) = unbounded_channel::<()>();
 
+    // The prompt indicator we look for in output (from Reedline example)
     let prompt_marker = "〉";
+
+    // ANSI escape sequence Reedline sends to query cursor position
     let cursor_query = "\x1b[6n";
 
+    // Clone writer for use inside the blocking reader thread
     let writer_clone = writer.clone();
+
+    // Spawn a blocking task to continuously read PTY output
     let reader_handle = task::spawn_blocking(move || {
+        // Large buffer to read chunks of output
         let mut buffer = [0u8; 16384];
+        // Accumulator for detecting patterns across reads
         let mut detect_buf = String::new();
 
         loop {
+            // Read from PTY master
             let n = match reader.read(&mut buffer) {
-                Ok(0) => break,
+                Ok(0) => break, // EOF → child exited
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => {
@@ -78,36 +129,40 @@ async fn main() -> Result<()> {
                 }
             };
 
-            log_file.write_all(&buffer[0..n]).ok();
+            // Save raw bytes to log file (this captures all ANSI escapes)
+            let _ = log_file.write_all(&buffer[0..n]);
 
+            // Convert chunk to string for pattern matching
             let chunk = String::from_utf8_lossy(&buffer[0..n]).to_string();
             detect_buf.push_str(&chunk);
 
-            // Handle cursor position queries
+            // Look for cursor position queries (\x1b[6n)
+            // Reedline uses these to know where the cursor is
             let mut handled = 0;
             while let Some(qpos) = detect_buf[handled..].find(cursor_query) {
                 let pos = handled + qpos;
-                println!("DEBUG: \\x1b[6n at {}", pos);
                 {
+                    // Immediately reply with a plausible cursor position
+                    // \x1b[1;1R = row 1, column 1 (top-left after clear)
                     let mut w = writer_clone.lock().unwrap();
-                    let resp = b"\x1b[1;1R";
-                    w.write_all(resp).ok();
-                    w.flush().ok();
-                    println!("DEBUG: Sent \\x1b[1;1R");
+                    let _ = w.write_all(b"\x1b[1;1R");
+                    let _ = w.flush();
                 }
                 handled = pos + cursor_query.len();
             }
+            // Remove handled portion to avoid re-processing
             if handled > 0 {
                 detect_buf = detect_buf[handled..].to_string();
             }
 
-            // Detect prompt ready
+            // Look for our prompt marker to know when Reedline is ready for input
             if detect_buf.contains(prompt_marker) {
-                println!("DEBUG: Prompt detected");
+                // Notify main task: "prompt is ready!"
                 let _ = prompt_sender.send(());
-                detect_buf.clear();
+                detect_buf.clear(); // reset buffer for next detection
             }
 
+            // Prevent detect_buf from growing forever
             if detect_buf.len() > 65536 {
                 detect_buf = detect_buf[detect_buf.len() - 32768..].to_string();
             }
@@ -116,63 +171,90 @@ async fn main() -> Result<()> {
         Ok::<(), io::Error>(())
     });
 
-    println!("Waiting for reedline demo to start...");
-    sleep(Duration::from_millis(1200)).await;
+    // Give Reedline time to print welcome message and draw first prompt
+    println!("Initializing reedline demo...");
+    sleep(Duration::from_millis(1500)).await;
 
-    // Pre-answer cursor query
+    // Pre-emptively send a cursor response in case Reedline asks early
     {
         let mut w = writer.lock().unwrap();
-        w.write_all(b"\x1b[1;1R")?;
-        w.flush()?;
+        let _ = w.write_all(b"\x1b[1;1R");
+        let _ = w.flush();
     }
 
-    // Kick start
-    {
-        let mut w = writer.lock().unwrap();
-        w.write_all(b"\r\n")?;
-        w.flush()?;
-    }
+    // Maximum time to wait for each prompt detection
+    let timeout_dur = Duration::from_secs(15);
 
+    // Wait for the very first prompt to appear
     println!("→ Waiting for first prompt...");
-    let timeout_dur = Duration::from_secs(10);
-    timeout(timeout_dur, prompt_receiver.recv())
-        .await
-        .context("Timeout waiting for next prompt")?
-        .context("Prompt channel closed unexpectedly")?;
-    println!("→ First prompt ready");
-
-    sleep(Duration::from_millis(300)).await;
-
-    println!("→ Sending command: {}", command);
-    {
-        let mut w = writer.lock().unwrap();
-        w.write_all(format!("{}\r\n", command).as_bytes())?;
-        w.flush()?;
+    match timeout(timeout_dur, prompt_receiver.recv()).await {
+        Ok(Some(_)) => println!("→ First prompt ready"),
+        Ok(None) => bail!("Prompt channel closed unexpectedly"),
+        Err(Elapsed { .. }) => bail!("Timeout waiting for first prompt"),
     }
 
-    println!("→ Waiting for next prompt...");
-    timeout(timeout_dur, prompt_receiver.recv()).await.ok(); // don't fail if no second detect
+    // Small delay to avoid race conditions between detection and writing
+    sleep(Duration::from_millis(400)).await;
 
-    sleep(Duration::from_millis(500)).await;
+    // Send cmd1 if user provided it
+    if let Some(cmd1) = &opt.cmd1 {
+        println!("→ Sending: {}", cmd1);
+        {
+            let mut w = writer.lock().unwrap();
+            // Write command + carriage return + newline (simulates typing Enter)
+            let _ = w.write_all(format!("{}\r\n", cmd1).as_bytes());
+            let _ = w.flush();
+        }
+        println!("→ Waiting for prompt after cmd1...");
+        match timeout(timeout_dur, prompt_receiver.recv()).await {
+            Ok(Some(_)) => println!("→ Prompt after cmd1 detected"),
+            Ok(None) => bail!("Prompt channel closed unexpectedly"),
+            Err(Elapsed { .. }) => bail!("Timeout waiting after cmd1"),
+        }
+        sleep(Duration::from_millis(400)).await;
+    }
 
+    // Send cmd2 if user provided it
+    if let Some(cmd2) = &opt.cmd2 {
+        println!("→ Sending: {}", cmd2);
+        {
+            let mut w = writer.lock().unwrap();
+            let _ = w.write_all(format!("{}\r\n", cmd2).as_bytes());
+            let _ = w.flush();
+        }
+        println!("→ Waiting for prompt after cmd2...");
+        match timeout(timeout_dur, prompt_receiver.recv()).await {
+            Ok(Some(_)) => println!("→ Prompt after cmd2 detected"),
+            Ok(None) => bail!("Prompt channel closed unexpectedly"),
+            Err(Elapsed { .. }) => bail!("Timeout waiting after cmd2"),
+        }
+        sleep(Duration::from_millis(400)).await;
+    }
+
+    // Always send exit to cleanly terminate the REPL
     println!("→ Sending exit");
     {
         let mut w = writer.lock().unwrap();
-        w.write_all(b"exit\r\n")?;
-        w.flush()?;
+        let _ = w.write_all(b"exit\r\n");
+        let _ = w.flush();
     }
 
+    // Wait for the child process to actually exit
+    println!("→ Waiting for process to exit...");
     let status_handle = task::spawn_blocking(move || child.wait());
     let status = status_handle.await??;
-    println!("Exited with: {:?}", status);
+    println!("→ Exited with status: {:?}", status);
 
+    // Clean up PTY handles
     drop(slave);
     drop(writer);
+
+    // Give reader thread time to finish writing to log
     sleep(Duration::from_millis(800)).await;
     let _ = reader_handle.await?;
 
-    println!("Done. Full ANSI capture in reedline_log.txt");
-    println!("View colors: cat reedline_log.txt | less -R");
+    println!("\nDone. Full session (with ANSI/colors) captured in reedline_log.txt");
+    println!("View: cat reedline_log.txt | less -R");
 
     Ok(())
 }
