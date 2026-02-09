@@ -1,4 +1,3 @@
-// Standard library imports for file I/O, paths, synchronization, etc.
 use std::env;
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
@@ -29,7 +28,7 @@ use tokio::time::{sleep, timeout}; // explicit import for timeout error type
 #[derive(StructOpt, Debug)]
 #[structopt(
     name = "reedline-runner",
-    about = "Runs commands in the Reedline semantic_prompt_interactive example via PTY"
+    about = "Run commands in Reedline semantic prompt demo via PTY"
 )]
 struct Opt {
     /// First command to send to the REPL (optional)
@@ -39,6 +38,14 @@ struct Opt {
     /// Second command to send to the REPL (optional)
     #[structopt(long = "cmd2")]
     cmd2: Option<String>,
+
+    /// PTY width (columns) – default 100
+    #[structopt(long = "width", default_value = "140")]
+    width: u16,
+
+    /// PTY height (rows) – default 24
+    #[structopt(long = "height", default_value = "24")]
+    height: u16,
 }
 
 #[tokio::main]
@@ -53,11 +60,10 @@ async fn main() -> Result<()> {
     // Create the PTY system (platform-specific pseudo-terminal factory)
     let pty_system = native_pty_system();
 
-    // Open a new PTY pair with reasonable size (30 rows × 140 cols)
-    // This gives us master (our side) and slave (child's side)
+    // Create PTY with user-specified (or default) size
     let pair = pty_system.openpty(PtySize {
-        rows: 30,
-        cols: 140,
+        rows: opt.height,
+        cols: opt.width,
         pixel_width: 0,
         pixel_height: 0,
     })?;
@@ -82,10 +88,10 @@ async fn main() -> Result<()> {
     // Wrap writer in Arc<Mutex<>> so reader thread can also write responses
     let writer = Arc::new(Mutex::new(writer_inner));
 
-    // Optional: resize PTY to ensure Reedline knows the window size
+    // Ensure PTY size is applied (some implementations need explicit resize after spawn)
     controller.resize(PtySize {
-        rows: 30,
-        cols: 140,
+        rows: opt.height,
+        cols: opt.width,
         pixel_width: 0,
         pixel_height: 0,
     })?;
@@ -253,8 +259,8 @@ async fn main() -> Result<()> {
     sleep(Duration::from_millis(800)).await;
     let _ = reader_handle.await?;
 
-    println!("\nDone. Full session (with ANSI/colors) captured in reedline_log.txt");
-    println!("View: cat reedline_log.txt | less -R");
+    println!("\nDone. Full session captured in reedline_log.txt");
+    println!("View with colors: cat reedline_log.txt | less -R");
 
     Ok(())
 }
